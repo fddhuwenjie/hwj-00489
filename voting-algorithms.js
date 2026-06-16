@@ -328,6 +328,168 @@ function checkSupermajority(results, totalVotes, threshold = 2/3) {
   };
 }
 
+function analyzeTrend(pollResultsList) {
+  if (!pollResultsList || pollResultsList.length < 2) {
+    return { error: '至少需要2个投票结果才能进行趋势分析', trends: [] };
+  }
+
+  const optionScores = {};
+  const pollTimestamps = [];
+
+  pollResultsList.forEach((pr, idx) => {
+    pollTimestamps.push(pr.timestamp || idx);
+    pr.results.forEach(r => {
+      if (!optionScores[r.text]) {
+        optionScores[r.text] = [];
+      }
+      while (optionScores[r.text].length < idx) {
+        optionScores[r.text].push(null);
+      }
+      optionScores[r.text].push(r.score);
+    });
+  });
+
+  const trends = Object.entries(optionScores).map(([optionText, scores]) => {
+    const validScores = scores.filter(s => s !== null);
+    if (validScores.length < 2) {
+      return { option: optionText, scores, trend: 'insufficient_data', change: 0 };
+    }
+
+    const first = validScores[0];
+    const last = validScores[validScores.length - 1];
+    const change = last - first;
+    const avg = validScores.reduce((a, b) => a + b, 0) / validScores.length;
+
+    let trend = 'stable';
+    if (change > 0.1 * avg) trend = 'rising';
+    else if (change < -0.1 * avg) trend = 'falling';
+
+    return {
+      option: optionText,
+      scores,
+      trend,
+      change: +change.toFixed(2),
+      changePercent: first > 0 ? +((change / first) * 100).toFixed(2) : 0,
+      average: +avg.toFixed(2),
+      max: Math.max(...validScores),
+      min: Math.min(...validScores)
+    };
+  });
+
+  return {
+    pollCount: pollResultsList.length,
+    timestamps: pollTimestamps,
+    trends
+  };
+}
+
+function calculateScoreMatrix(poll, votes, options, users) {
+  const matrix = [];
+  const optionLabels = options.map(o => o.text);
+  const userLabels = [];
+
+  users.forEach(user => {
+    const userVote = votes.find(v => v.user_id === user.id);
+    if (!userVote) return;
+
+    userLabels.push(user.display_name || user.username);
+    const row = [];
+
+    if (userVote.is_abstain) {
+      options.forEach(() => row.push(null));
+    } else {
+      const voteData = JSON.parse(userVote.vote_data);
+      options.forEach(opt => {
+        if (poll.type === 'single') {
+          row.push(voteData.option_id === opt.id ? 1 : 0);
+        } else if (poll.type === 'multiple') {
+          row.push((voteData.option_ids || []).includes(opt.id) ? 1 : 0);
+        } else if (poll.type === 'ranked') {
+          const rankIdx = (voteData.ranking || []).indexOf(opt.id);
+          row.push(rankIdx >= 0 ? options.length - rankIdx : 0);
+        } else if (poll.type === 'score') {
+          row.push(voteData.scores ? (voteData.scores[opt.id] || 0) : null);
+        } else if (poll.type === 'weighted') {
+          row.push(voteData.allocations ? (voteData.allocations[opt.id] || 0) : null);
+        } else {
+          row.push(null);
+        }
+      });
+    }
+    matrix.push(row);
+  });
+
+  return { matrix, optionLabels, userLabels };
+}
+
+function calculateSankeyFlow(multiRoundVotes, options) {
+  if (multiRoundVotes.length < 2) {
+    return { error: '至少需要2轮投票数据', nodes: [], links: [] };
+  }
+
+  const nodes = [];
+  const optionMap = {};
+
+  options.forEach((opt, idx) => {
+    const nodeId = `opt_${idx}`;
+    optionMap[opt.id] = { id: nodeId, name: opt.text, index: idx };
+    nodes.push({ id: nodeId, name: opt.text, round: 0 });
+  });
+
+  const roundCount = multiRoundVotes.length;
+  for (let r = 1; r < roundCount; r++) {
+    options.forEach((opt, idx) => {
+      nodes.push({ id: `opt_${idx}_r${r}`, name: opt.text, round: r });
+    });
+  }
+
+  const links = [];
+  for (let r = 0; r < roundCount - 1; r++) {
+    const roundVotes = multiRoundVotes[r];
+    const nextRoundVotes = multiRoundVotes[r + 1];
+
+    const flowMap = {};
+
+    roundVotes.forEach(vote => {
+      if (vote.is_abstain) return;
+      const prevData = JSON.parse(vote.vote_data);
+      const nextVote = nextRoundVotes.find(nv => nv.user_id === vote.user_id);
+      if (!nextVote || nextVote.is_abstain) return;
+      const nextData = JSON.parse(nextVote.vote_data);
+
+      let prevOpt = null;
+      if (prevData.option_id) prevOpt = prevData.option_id;
+      else if (prevData.ranking && prevData.ranking.length > 0) prevOpt = prevData.ranking[0];
+      else if (prevData.option_ids && prevData.option_ids.length > 0) prevOpt = prevData.option_ids[0];
+
+      let nextOpt = null;
+      if (nextData.option_id) nextOpt = nextData.option_id;
+      else if (nextData.ranking && nextData.ranking.length > 0) nextOpt = nextData.ranking[0];
+      else if (nextData.option_ids && nextData.option_ids.length > 0) nextOpt = nextData.option_ids[0];
+
+      if (prevOpt && nextOpt && optionMap[prevOpt] && optionMap[nextOpt]) {
+        const key = `${prevOpt}_${nextOpt}`;
+        flowMap[key] = (flowMap[key] || 0) + (vote.weight || 1);
+      }
+    });
+
+    Object.entries(flowMap).forEach(([key, value]) => {
+      const [prevId, nextId] = key.split('_').map(Number);
+      const prevInfo = optionMap[prevId];
+      const nextInfo = optionMap[nextId];
+      if (prevInfo && nextInfo) {
+        links.push({
+          source: r === 0 ? prevInfo.id : `opt_${prevInfo.index}_r${r}`,
+          target: `opt_${nextInfo.index}_r${r + 1}`,
+          value
+        });
+      }
+    });
+  }
+
+  return { nodes, links, roundCount };
+}
+
 module.exports = {
   calculateResults,
   calculatePlurality,
@@ -338,5 +500,8 @@ module.exports = {
   findCondorcetWinner,
   findSmithSet,
   analyzeStability,
-  checkSupermajority
+  checkSupermajority,
+  analyzeTrend,
+  calculateScoreMatrix,
+  calculateSankeyFlow
 };

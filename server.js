@@ -11,7 +11,10 @@ const {
   findCondorcetWinner,
   findSmithSet,
   analyzeStability,
-  checkSupermajority
+  checkSupermajority,
+  analyzeTrend,
+  calculateScoreMatrix,
+  calculateSankeyFlow
 } = require('./voting-algorithms');
 
 const app = express();
@@ -755,6 +758,721 @@ app.get('/api/polls/:id/proxy', authenticateToken, (req, res) => {
 
   res.json(proxies);
 });
+
+function ensureUserSettings(userId) {
+  const existing = db.prepare('SELECT * FROM user_settings WHERE user_id = ?').get(userId);
+  if (!existing) {
+    db.prepare('INSERT INTO user_settings (user_id) VALUES (?)').run(userId);
+  }
+}
+
+app.get('/api/user/settings', authenticateToken, (req, res) => {
+  ensureUserSettings(req.user.id);
+  const settings = db.prepare('SELECT * FROM user_settings WHERE user_id = ?').get(req.user.id);
+  res.json(settings);
+});
+
+app.put('/api/user/settings', authenticateToken, (req, res) => {
+  ensureUserSettings(req.user.id);
+  const { notify_before_end, notify_before_start, notify_result_ready, notify_new_invite } = req.body;
+  db.prepare(`
+    UPDATE user_settings SET
+      notify_before_end = ?,
+      notify_before_start = ?,
+      notify_result_ready = ?,
+      notify_new_invite = ?
+    WHERE user_id = ?
+  `).run(
+    notify_before_end ? 1 : 0,
+    notify_before_start ? 1 : 0,
+    notify_result_ready ? 1 : 0,
+    notify_new_invite ? 1 : 0,
+    req.user.id
+  );
+  res.json({ message: '设置已保存' });
+});
+
+app.get('/api/notifications', authenticateToken, (req, res) => {
+  const { limit = 20, offset = 0 } = req.query;
+  const notifications = db.prepare(`
+    SELECT n.*, p.title as poll_title
+    FROM notifications n
+    LEFT JOIN polls p ON n.poll_id = p.id
+    WHERE n.user_id = ?
+    ORDER BY n.created_at DESC
+    LIMIT ? OFFSET ?
+  `).all(req.user.id, parseInt(limit), parseInt(offset));
+  const unreadCount = db.prepare('SELECT COUNT(*) as count FROM notifications WHERE user_id = ? AND is_read = 0').get(req.user.id).count;
+  res.json({ notifications, unreadCount });
+});
+
+app.put('/api/notifications/:id/read', authenticateToken, (req, res) => {
+  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+  res.json({ message: '已标记为已读' });
+});
+
+app.put('/api/notifications/read-all', authenticateToken, (req, res) => {
+  db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.user.id);
+  res.json({ message: '已全部标记为已读' });
+});
+
+app.post('/api/templates', authenticateToken, (req, res) => {
+  const { name, description, poll_type, options, rules, is_public } = req.body;
+  if (!name || !poll_type || !options || options.length < 2) {
+    return res.status(400).json({ error: '名称、类型、至少2个选项必填' });
+  }
+  try {
+    const stmt = db.prepare(`
+      INSERT INTO poll_templates (name, description, poll_type, options_json, rules_json, creator_id, is_public)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    const result = stmt.run(
+      name, description || '', poll_type,
+      JSON.stringify(options),
+      JSON.stringify(rules || {}),
+      req.user.id, is_public ? 1 : 0
+    );
+    res.json({ id: result.lastInsertRowid, message: '模板创建成功' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/templates/from-poll/:pollId', authenticateToken, (req, res) => {
+  const pollId = req.params.pollId;
+  const { name, description, is_public } = req.body;
+  const poll = db.prepare('SELECT * FROM polls WHERE id = ?').get(pollId);
+  if (!poll) return res.status(404).json({ error: '投票不存在' });
+  if (poll.creator_id !== req.user.id) return res.status(403).json({ error: '只有创建者可以保存为模板' });
+
+  const options = db.prepare('SELECT text FROM options WHERE poll_id = ? ORDER BY option_order').all(pollId).map(o => o.text);
+  const rules = {
+    is_anonymous: !!poll.is_anonymous,
+    allow_abstain: !!poll.allow_abstain,
+    require_supermajority: !!poll.require_supermajority,
+    weighted_voting: !!poll.weighted_voting,
+    total_rounds: poll.total_rounds
+  };
+
+  try {
+    const stmt = db.prepare(`
+      INSERT INTO poll_templates (name, description, poll_type, options_json, rules_json, creator_id, is_public)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    const result = stmt.run(
+      name || poll.title,
+      description || poll.description || '',
+      poll.type,
+      JSON.stringify(options),
+      JSON.stringify(rules),
+      req.user.id,
+      is_public ? 1 : 0
+    );
+    res.json({ id: result.lastInsertRowid, message: '模板已保存' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/templates', authenticateToken, (req, res) => {
+  const { scope = 'mine' } = req.query;
+  let templates;
+  if (scope === 'public') {
+    templates = db.prepare(`
+      SELECT t.*, u.display_name as creator_name
+      FROM poll_templates t
+      LEFT JOIN users u ON t.creator_id = u.id
+      WHERE t.is_public = 1
+      ORDER BY t.usage_count DESC, t.created_at DESC
+    `).all();
+  } else {
+    templates = db.prepare(`
+      SELECT t.*, u.display_name as creator_name
+      FROM poll_templates t
+      LEFT JOIN users u ON t.creator_id = u.id
+      WHERE t.creator_id = ?
+      ORDER BY t.created_at DESC
+    `).all(req.user.id);
+  }
+  templates.forEach(t => {
+    t.options = JSON.parse(t.options_json);
+    t.rules = JSON.parse(t.rules_json);
+    t.is_owner = t.creator_id === req.user.id;
+  });
+  res.json(templates);
+});
+
+app.get('/api/templates/:id', authenticateToken, (req, res) => {
+  const tpl = db.prepare('SELECT * FROM poll_templates WHERE id = ?').get(req.params.id);
+  if (!tpl) return res.status(404).json({ error: '模板不存在' });
+  if (!tpl.is_public && tpl.creator_id !== req.user.id) {
+    return res.status(403).json({ error: '无权访问此模板' });
+  }
+  tpl.options = JSON.parse(tpl.options_json);
+  tpl.rules = JSON.parse(tpl.rules_json);
+  res.json(tpl);
+});
+
+app.put('/api/templates/:id', authenticateToken, (req, res) => {
+  const tpl = db.prepare('SELECT * FROM poll_templates WHERE id = ?').get(req.params.id);
+  if (!tpl) return res.status(404).json({ error: '模板不存在' });
+  if (tpl.creator_id !== req.user.id) return res.status(403).json({ error: '只有创建者可以修改' });
+
+  const { name, description, options, rules, is_public } = req.body;
+  try {
+    db.prepare(`
+      UPDATE poll_templates SET
+        name = ?, description = ?, options_json = ?, rules_json = ?, is_public = ?
+      WHERE id = ?
+    `).run(
+      name || tpl.name,
+      description !== undefined ? description : tpl.description,
+      options ? JSON.stringify(options) : tpl.options_json,
+      rules ? JSON.stringify(rules) : tpl.rules_json,
+      is_public !== undefined ? (is_public ? 1 : 0) : tpl.is_public,
+      req.params.id
+    );
+    res.json({ message: '模板已更新' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/templates/:id', authenticateToken, (req, res) => {
+  const tpl = db.prepare('SELECT * FROM poll_templates WHERE id = ?').get(req.params.id);
+  if (!tpl) return res.status(404).json({ error: '模板不存在' });
+  if (tpl.creator_id !== req.user.id) return res.status(403).json({ error: '只有创建者可以删除' });
+  db.prepare('DELETE FROM poll_templates WHERE id = ?').run(req.params.id);
+  res.json({ message: '模板已删除' });
+});
+
+app.post('/api/templates/:id/clone', authenticateToken, (req, res) => {
+  const tpl = db.prepare('SELECT * FROM poll_templates WHERE id = ?').get(req.params.id);
+  if (!tpl) return res.status(404).json({ error: '模板不存在' });
+  if (!tpl.is_public && tpl.creator_id !== req.user.id) {
+    return res.status(403).json({ error: '无权克隆此模板' });
+  }
+  try {
+    const stmt = db.prepare(`
+      INSERT INTO poll_templates (name, description, poll_type, options_json, rules_json, creator_id, is_public, usage_count)
+      VALUES (?, ?, ?, ?, ?, ?, 0, 0)
+    `);
+    const result = stmt.run(
+      `${tpl.name} (副本)`,
+      tpl.description,
+      tpl.poll_type,
+      tpl.options_json,
+      tpl.rules_json,
+      req.user.id
+    );
+    db.prepare('UPDATE poll_templates SET usage_count = usage_count + 1 WHERE id = ?').run(req.params.id);
+    res.json({ id: result.lastInsertRowid, message: '模板已克隆到我的模板' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/groups', authenticateToken, (req, res) => {
+  const { name, description, global_deadline } = req.body;
+  if (!name) return res.status(400).json({ error: '议程名称必填' });
+  try {
+    const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), -1) as max FROM poll_groups WHERE creator_id = ?').get(req.user.id).max;
+    const result = db.prepare(`
+      INSERT INTO poll_groups (name, description, creator_id, global_deadline, sort_order)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(name, description || '', req.user.id, global_deadline || null, maxOrder + 1);
+    res.json({ id: result.lastInsertRowid, message: '议程已创建' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/groups', authenticateToken, (req, res) => {
+  const groups = db.prepare(`
+    SELECT g.*, u.display_name as creator_name,
+      (SELECT COUNT(*) FROM poll_group_items gi WHERE gi.group_id = g.id) as poll_count
+    FROM poll_groups g
+    LEFT JOIN users u ON g.creator_id = u.id
+    WHERE g.creator_id = ?
+    ORDER BY g.sort_order, g.created_at DESC
+  `).all(req.user.id);
+
+  groups.forEach(g => {
+    const items = db.prepare(`
+      SELECT gi.*, p.title, p.status, p.deadline, p.current_round, p.total_rounds
+      FROM poll_group_items gi
+      JOIN polls p ON gi.poll_id = p.id
+      WHERE gi.group_id = ?
+      ORDER BY gi.item_order
+    `).all(g.id);
+    g.items = items;
+
+    let completed = 0, active = 0, pending = 0;
+    items.forEach((item, idx) => {
+      const isEnded = item.status === 'ended' || (item.deadline && new Date(item.deadline) < new Date());
+      if (isEnded) completed++;
+      else if (idx === 0 || items[idx - 1] && (items[idx - 1].status === 'ended' || (items[idx - 1].deadline && new Date(items[idx - 1].deadline) < new Date()))) active++;
+      else pending++;
+    });
+    g.progress = { completed, active, pending, total: items.length };
+  });
+
+  res.json(groups);
+});
+
+app.get('/api/groups/:id', authenticateToken, (req, res) => {
+  const group = db.prepare('SELECT * FROM poll_groups WHERE id = ?').get(req.params.id);
+  if (!group) return res.status(404).json({ error: '议程不存在' });
+  if (group.creator_id !== req.user.id) return res.status(403).json({ error: '无权访问' });
+
+  const items = db.prepare(`
+    SELECT gi.*, p.*, u.display_name as creator_name
+    FROM poll_group_items gi
+    JOIN polls p ON gi.poll_id = p.id
+    LEFT JOIN users u ON p.creator_id = u.id
+    WHERE gi.group_id = ?
+    ORDER BY gi.item_order
+  `).all(req.params.id);
+  group.items = items;
+  res.json(group);
+});
+
+app.put('/api/groups/:id', authenticateToken, (req, res) => {
+  const group = db.prepare('SELECT * FROM poll_groups WHERE id = ?').get(req.params.id);
+  if (!group) return res.status(404).json({ error: '议程不存在' });
+  if (group.creator_id !== req.user.id) return res.status(403).json({ error: '无权修改' });
+
+  const { name, description, global_deadline } = req.body;
+  db.prepare(`
+    UPDATE poll_groups SET name = ?, description = ?, global_deadline = ? WHERE id = ?
+  `).run(name || group.name, description !== undefined ? description : group.description, global_deadline !== undefined ? global_deadline : group.global_deadline, req.params.id);
+  res.json({ message: '议程已更新' });
+});
+
+app.delete('/api/groups/:id', authenticateToken, (req, res) => {
+  const group = db.prepare('SELECT * FROM poll_groups WHERE id = ?').get(req.params.id);
+  if (!group) return res.status(404).json({ error: '议程不存在' });
+  if (group.creator_id !== req.user.id) return res.status(403).json({ error: '无权删除' });
+  db.prepare('DELETE FROM poll_groups WHERE id = ?').run(req.params.id);
+  res.json({ message: '议程已删除' });
+});
+
+app.post('/api/groups/:id/items', authenticateToken, (req, res) => {
+  const group = db.prepare('SELECT * FROM poll_groups WHERE id = ?').get(req.params.id);
+  if (!group) return res.status(404).json({ error: '议程不存在' });
+  if (group.creator_id !== req.user.id) return res.status(403).json({ error: '无权修改' });
+
+  const { poll_id } = req.body;
+  const maxOrder = db.prepare('SELECT COALESCE(MAX(item_order), -1) as max FROM poll_group_items WHERE group_id = ?').get(req.params.id).max;
+  try {
+    db.prepare(`
+      INSERT INTO poll_group_items (group_id, poll_id, item_order) VALUES (?, ?, ?)
+    `).run(req.params.id, poll_id, maxOrder + 1);
+    res.json({ message: '投票已添加到议程' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put('/api/groups/:id/reorder', authenticateToken, (req, res) => {
+  const group = db.prepare('SELECT * FROM poll_groups WHERE id = ?').get(req.params.id);
+  if (!group) return res.status(404).json({ error: '议程不存在' });
+  if (group.creator_id !== req.user.id) return res.status(403).json({ error: '无权修改' });
+
+  const { ordered_poll_ids } = req.body;
+  const transaction = db.transaction(() => {
+    ordered_poll_ids.forEach((pollId, idx) => {
+      db.prepare(`
+        UPDATE poll_group_items SET item_order = ? WHERE group_id = ? AND poll_id = ?
+      `).run(idx, req.params.id, pollId);
+    });
+  });
+  transaction();
+  res.json({ message: '排序已更新' });
+});
+
+app.delete('/api/groups/:groupId/items/:pollId', authenticateToken, (req, res) => {
+  const group = db.prepare('SELECT * FROM poll_groups WHERE id = ?').get(req.params.groupId);
+  if (!group) return res.status(404).json({ error: '议程不存在' });
+  if (group.creator_id !== req.user.id) return res.status(403).json({ error: '无权修改' });
+
+  db.prepare('DELETE FROM poll_group_items WHERE group_id = ? AND poll_id = ?').run(req.params.groupId, req.params.pollId);
+  res.json({ message: '已从议程中移除' });
+});
+
+app.get('/api/groups/:id/export', authenticateToken, (req, res) => {
+  const group = db.prepare('SELECT * FROM poll_groups WHERE id = ?').get(req.params.id);
+  if (!group) return res.status(404).json({ error: '议程不存在' });
+  if (group.creator_id !== req.user.id) return res.status(403).json({ error: '无权导出' });
+
+  const items = db.prepare(`
+    SELECT gi.*, p.* FROM poll_group_items gi
+    JOIN polls p ON gi.poll_id = p.id
+    WHERE gi.group_id = ? ORDER BY gi.item_order
+  `).all(req.params.id);
+
+  let reportsHtml = '';
+  items.forEach((poll, idx) => {
+    const options = db.prepare('SELECT * FROM options WHERE poll_id = ? ORDER BY option_order').all(poll.id);
+    let votes = db.prepare('SELECT * FROM votes WHERE poll_id = ? AND round = ?').all(poll.id, poll.current_round);
+    if (poll.weighted_voting) {
+      votes = votes.map(v => {
+        const u = db.prepare('SELECT weight FROM users WHERE id = ?').get(v.user_id);
+        return { ...v, weight: u?.weight || 1 };
+      });
+    } else {
+      votes = votes.map(v => ({ ...v, weight: 1 }));
+    }
+    const results = calculateResults(poll.type, votes, options.filter(o => !o.eliminated));
+
+    reportsHtml += `
+      <div style="margin-top:30px; padding:20px; background:#f9f9f9; border-radius:8px;">
+        <h3>#${idx + 1} ${poll.title}</h3>
+        <p style="color:#666;">${poll.description || ''}</p>
+        <table style="width:100%; border-collapse:collapse; margin-top:12px;">
+          <tr><th style="padding:8px; background:#007bff; color:white;">排名</th><th style="padding:8px; background:#007bff; color:white;">选项</th><th style="padding:8px; background:#007bff; color:white;">得分</th></tr>
+          ${results.results.map((r, i) => `<tr><td style="padding:8px; border-bottom:1px solid #ddd;">${i + 1}</td><td style="padding:8px; border-bottom:1px solid #ddd;">${r.text}</td><td style="padding:8px; border-bottom:1px solid #ddd;">${r.score}${r.percentage !== undefined ? ` (${r.percentage}%)` : ''}</td></tr>`).join('')}
+        </table>
+        <p style="margin-top:8px; font-size:13px; color:#888;">参与: ${results.totalVotes} 人</p>
+      </div>
+    `;
+  });
+
+  const html = `
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>议程汇总报告 - ${group.name}</title>
+<style>body{font-family:Arial,sans-serif;max-width:900px;margin:0 auto;padding:20px;} h1{color:#333;border-bottom:2px solid #007bff;padding-bottom:10px;}</style>
+</head><body>
+<h1>📋 ${group.name}</h1>
+<p>${group.description || ''}</p>
+<p style="color:#666;">创建时间: ${group.created_at}</p>
+${reportsHtml}
+<p style="margin-top:40px;color:#999;font-size:12px;">导出时间: ${new Date().toLocaleString('zh-CN')}</p>
+</body></html>`;
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="group-${req.params.id}-report.html"`);
+  res.send(html);
+});
+
+app.get('/api/polls/:id/comments', authenticateToken, (req, res) => {
+  const { sort = 'time', limit = 20, offset = 0 } = req.query;
+  const pollId = req.params.id;
+
+  let orderBy = 'c.is_pinned DESC, c.created_at DESC';
+  if (sort === 'hot') orderBy = 'c.is_pinned DESC, c.like_count DESC, c.created_at DESC';
+
+  const comments = db.prepare(`
+    SELECT c.*, u.display_name, u.username,
+      EXISTS(SELECT 1 FROM comment_likes cl WHERE cl.comment_id = c.id AND cl.user_id = ?) as liked
+    FROM poll_comments c
+    JOIN users u ON c.user_id = u.id
+    WHERE c.poll_id = ? AND c.parent_id = 0
+    ORDER BY ${orderBy}
+    LIMIT ? OFFSET ?
+  `).all(req.user.id, pollId, parseInt(limit), parseInt(offset));
+
+  const commentIds = comments.map(c => c.id);
+  const replies = commentIds.length > 0 ? db.prepare(`
+    SELECT c.*, u.display_name, u.username,
+      EXISTS(SELECT 1 FROM comment_likes cl WHERE cl.comment_id = c.id AND cl.user_id = ?) as liked
+    FROM poll_comments c
+    JOIN users u ON c.user_id = u.id
+    WHERE c.parent_id IN (${commentIds.map(() => '?').join(',')})
+    ORDER BY c.created_at ASC
+  `).all(req.user.id, ...commentIds) : [];
+
+  const replyMap = {};
+  replies.forEach(r => {
+    if (!replyMap[r.parent_id]) replyMap[r.parent_id] = [];
+    replyMap[r.parent_id].push(r);
+  });
+
+  comments.forEach(c => {
+    c.replies = replyMap[c.id] || [];
+  });
+
+  const total = db.prepare('SELECT COUNT(*) as count FROM poll_comments WHERE poll_id = ? AND parent_id = 0').get(pollId).count;
+  res.json({ comments, total, hasMore: offset + comments.length < total });
+});
+
+app.post('/api/polls/:id/comments', authenticateToken, (req, res) => {
+  const { content, parent_id = 0 } = req.body;
+  if (!content || !content.trim()) return res.status(400).json({ error: '评论内容不能为空' });
+
+  if (parent_id > 0) {
+    const parent = db.prepare('SELECT * FROM poll_comments WHERE id = ?').get(parent_id);
+    if (!parent) return res.status(400).json({ error: '父评论不存在' });
+    if (parent.parent_id > 0) return res.status(400).json({ error: '只支持二级评论' });
+  }
+
+  try {
+    const result = db.prepare(`
+      INSERT INTO poll_comments (poll_id, user_id, content, parent_id)
+      VALUES (?, ?, ?, ?)
+    `).run(req.params.id, req.user.id, content.trim(), parent_id);
+    res.json({ id: result.lastInsertRowid, message: '评论成功' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/comments/:id/like', authenticateToken, (req, res) => {
+  const comment = db.prepare('SELECT * FROM poll_comments WHERE id = ?').get(req.params.id);
+  if (!comment) return res.status(404).json({ error: '评论不存在' });
+
+  const existing = db.prepare('SELECT * FROM comment_likes WHERE comment_id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  if (existing) {
+    db.prepare('DELETE FROM comment_likes WHERE comment_id = ? AND user_id = ?').run(req.params.id, req.user.id);
+    db.prepare('UPDATE poll_comments SET like_count = like_count - 1 WHERE id = ?').run(req.params.id);
+    res.json({ liked: false, like_count: comment.like_count - 1 });
+  } else {
+    db.prepare('INSERT INTO comment_likes (comment_id, user_id) VALUES (?, ?)').run(req.params.id, req.user.id);
+    db.prepare('UPDATE poll_comments SET like_count = like_count + 1 WHERE id = ?').run(req.params.id);
+    res.json({ liked: true, like_count: comment.like_count + 1 });
+  }
+});
+
+app.put('/api/comments/:id/pin', authenticateToken, (req, res) => {
+  const comment = db.prepare(`
+    SELECT c.*, p.creator_id FROM poll_comments c
+    JOIN polls p ON c.poll_id = p.id
+    WHERE c.id = ?
+  `).get(req.params.id);
+  if (!comment) return res.status(404).json({ error: '评论不存在' });
+  if (comment.creator_id !== req.user.id) return res.status(403).json({ error: '只有管理员可置顶' });
+
+  const newPin = comment.is_pinned ? 0 : 1;
+  db.prepare('UPDATE poll_comments SET is_pinned = ? WHERE id = ?').run(newPin, req.params.id);
+  res.json({ is_pinned: !!newPin, message: newPin ? '已置顶' : '已取消置顶' });
+});
+
+app.delete('/api/comments/:id', authenticateToken, (req, res) => {
+  const comment = db.prepare(`
+    SELECT c.*, p.creator_id as poll_creator FROM poll_comments c
+    JOIN polls p ON c.poll_id = p.id
+    WHERE c.id = ?
+  `).get(req.params.id);
+  if (!comment) return res.status(404).json({ error: '评论不存在' });
+  if (comment.user_id !== req.user.id && comment.poll_creator !== req.user.id) {
+    return res.status(403).json({ error: '无权删除' });
+  }
+  db.prepare('DELETE FROM poll_comments WHERE id = ? OR parent_id = ?').run(req.params.id, req.params.id);
+  res.json({ message: '评论已删除' });
+});
+
+app.post('/api/polls/:id/reminders', authenticateToken, (req, res) => {
+  const poll = db.prepare('SELECT * FROM polls WHERE id = ?').get(req.params.id);
+  if (!poll) return res.status(404).json({ error: '投票不存在' });
+  if (poll.creator_id !== req.user.id) return res.status(403).json({ error: '只有创建者可设置提醒' });
+
+  const { reminder_type, reminder_time } = req.body;
+  const validTypes = ['before_end', 'before_start', 'custom'];
+  if (!validTypes.includes(reminder_type)) return res.status(400).json({ error: '无效提醒类型' });
+
+  try {
+    db.prepare(`
+      INSERT INTO poll_reminders (poll_id, reminder_time, reminder_type) VALUES (?, ?, ?)
+    `).run(req.params.id, reminder_time, reminder_type);
+    res.json({ message: '提醒已设置' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/polls/:id/visualization/heatmap', authenticateToken, (req, res) => {
+  const pollId = req.params.id;
+  const poll = db.prepare('SELECT * FROM polls WHERE id = ?').get(pollId);
+  if (!poll) return res.status(404).json({ error: '投票不存在' });
+
+  const options = db.prepare('SELECT * FROM options WHERE poll_id = ? ORDER BY option_order').all(pollId);
+  let votes = db.prepare('SELECT * FROM votes WHERE poll_id = ? AND round = ?').all(pollId, poll.current_round);
+  const voters = db.prepare(`
+    SELECT DISTINCT u.id, u.display_name, u.username
+    FROM votes v JOIN users u ON v.user_id = u.id
+    WHERE v.poll_id = ? AND v.round = ?
+  `).all(pollId, poll.current_round);
+
+  const heatmap = calculateScoreMatrix(poll, votes, options, voters);
+  res.json(heatmap);
+});
+
+app.get('/api/polls/:id/visualization/sankey', authenticateToken, (req, res) => {
+  const pollId = req.params.id;
+  const poll = db.prepare('SELECT * FROM polls WHERE id = ?').get(pollId);
+  if (!poll) return res.status(404).json({ error: '投票不存在' });
+
+  const options = db.prepare('SELECT * FROM options WHERE poll_id = ? ORDER BY option_order').all(pollId);
+  const multiRoundVotes = [];
+
+  for (let r = 1; r <= poll.current_round; r++) {
+    let votes = db.prepare('SELECT * FROM votes WHERE poll_id = ? AND round = ?').all(pollId, r);
+    if (poll.weighted_voting) {
+      votes = votes.map(v => {
+        const u = db.prepare('SELECT weight FROM users WHERE id = ?').get(v.user_id);
+        return { ...v, weight: u?.weight || 1 };
+      });
+    } else {
+      votes = votes.map(v => ({ ...v, weight: 1 }));
+    }
+    multiRoundVotes.push(votes);
+  }
+
+  const sankey = calculateSankeyFlow(multiRoundVotes, options);
+  res.json(sankey);
+});
+
+app.get('/api/polls/:id/visualization/radar', authenticateToken, (req, res) => {
+  const pollId = req.params.id;
+  const poll = db.prepare('SELECT * FROM polls WHERE id = ?').get(pollId);
+  if (!poll) return res.status(404).json({ error: '投票不存在' });
+
+  const options = db.prepare('SELECT * FROM options WHERE poll_id = ? ORDER BY option_order').all(pollId);
+  let votes = db.prepare('SELECT * FROM votes WHERE poll_id = ? AND round = ?').all(pollId, poll.current_round);
+  if (poll.weighted_voting) {
+    votes = votes.map(v => {
+      const u = db.prepare('SELECT weight FROM users WHERE id = ?').get(v.user_id);
+      return { ...v, weight: u?.weight || 1 };
+    });
+  } else {
+    votes = votes.map(v => ({ ...v, weight: 1 }));
+  }
+
+  const results = calculateResults(poll.type, votes, options.filter(o => !o.eliminated));
+
+  const radarData = {
+    labels: options.map(o => o.text),
+    datasets: [{
+      label: '得分',
+      data: options.map(opt => {
+        const r = results.results.find(x => x.option_id === opt.id);
+        return r ? r.score : 0;
+      })
+    }]
+  };
+
+  if (poll.type === 'score') {
+    radarData.dimensions = ['平均分', '最高分比例', '参与率', '标准差', '稳定性'];
+    radarData.datasets = options.map(opt => {
+      const optVotes = [];
+      votes.forEach(v => {
+        if (v.is_abstain) return;
+        const vd = JSON.parse(v.vote_data);
+        if (vd.scores && vd.scores[opt.id] !== undefined) {
+          optVotes.push(vd.scores[opt.id]);
+        }
+      });
+      const avg = optVotes.length > 0 ? optVotes.reduce((a, b) => a + b, 0) / optVotes.length : 0;
+      const highRate = optVotes.length > 0 ? (optVotes.filter(s => s >= 8).length / optVotes.length) * 100 : 0;
+      const participation = votes.length > 0 ? (optVotes.length / votes.filter(v => !v.is_abstain).length) * 100 : 0;
+      const variance = optVotes.length > 0 ? optVotes.reduce((s, v) => s + Math.pow(v - avg, 2), 0) / optVotes.length : 0;
+      const stdDev = Math.sqrt(variance);
+      const stability = stdDev > 0 ? Math.max(0, 100 - stdDev * 10) : 100;
+      return {
+        label: opt.text,
+        data: [+avg.toFixed(2), +highRate.toFixed(2), +participation.toFixed(2), +stdDev.toFixed(2), +stability.toFixed(2)]
+      };
+    });
+  }
+
+  res.json(radarData);
+});
+
+app.post('/api/polls/compare', authenticateToken, (req, res) => {
+  const { poll_ids } = req.body;
+  if (!poll_ids || poll_ids.length < 2) {
+    return res.status(400).json({ error: '至少选择2个投票进行对比' });
+  }
+
+  const pollResultsList = [];
+  const pollInfo = [];
+
+  for (const pid of poll_ids) {
+    const poll = db.prepare('SELECT * FROM polls WHERE id = ?').get(pid);
+    if (!poll) continue;
+    const options = db.prepare('SELECT * FROM options WHERE poll_id = ? ORDER BY option_order').all(pid);
+    let votes = db.prepare('SELECT * FROM votes WHERE poll_id = ? AND round = ?').all(pid, poll.current_round);
+    if (poll.weighted_voting) {
+      votes = votes.map(v => {
+        const u = db.prepare('SELECT weight FROM users WHERE id = ?').get(v.user_id);
+        return { ...v, weight: u?.weight || 1 };
+      });
+    } else {
+      votes = votes.map(v => ({ ...v, weight: 1 }));
+    }
+    const results = calculateResults(poll.type, votes, options.filter(o => !o.eliminated));
+    pollResultsList.push({
+      poll_id: pid,
+      title: poll.title,
+      timestamp: poll.created_at,
+      type: poll.type,
+      results: results.results
+    });
+    pollInfo.push({ id: poll.id, title: poll.title, type: poll.type, created_at: poll.created_at });
+  }
+
+  if (pollResultsList.length < 2) {
+    return res.status(400).json({ error: '有效投票不足2个' });
+  }
+
+  const trend = analyzeTrend(pollResultsList);
+  res.json({ polls: pollInfo, trend });
+});
+
+function checkReminders() {
+  const now = new Date().toISOString();
+
+  const dueReminders = db.prepare(`
+    SELECT pr.*, p.title, p.deadline FROM poll_reminders pr
+    JOIN polls p ON pr.poll_id = p.id
+    WHERE pr.is_sent = 0 AND pr.reminder_time <= ?
+  `).all(now);
+
+  dueReminders.forEach(reminder => {
+    const invitedUsers = db.prepare('SELECT user_id FROM invitations WHERE poll_id = ?').all(reminder.poll_id);
+    const votedUsers = db.prepare('SELECT DISTINCT user_id FROM votes WHERE poll_id = ?').all(reminder.poll_id).map(v => v.user_id);
+    const notVotedUsers = invitedUsers.filter(u => !votedUsers.includes(u.user_id));
+
+    notVotedUsers.forEach(u => {
+      const settings = db.prepare('SELECT * FROM user_settings WHERE user_id = ?').get(u.user_id) || {};
+      if (reminder.reminder_type === 'before_end' && settings.notify_before_end === 0) return;
+      if (reminder.reminder_type === 'before_start' && settings.notify_before_start === 0) return;
+
+      db.prepare(`
+        INSERT INTO notifications (user_id, poll_id, type, title, content)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(
+        u.user_id,
+        reminder.poll_id,
+        reminder.reminder_type,
+        `投票提醒：${reminder.title}`,
+        reminder.reminder_type === 'before_end' ? '该投票即将截止，请尽快完成投票！' : '投票即将开始，请留意！'
+      );
+    });
+
+    db.prepare('UPDATE poll_reminders SET is_sent = 1 WHERE id = ?').run(reminder.id);
+  });
+
+  const polls = db.prepare(`
+    SELECT p.* FROM polls p
+    WHERE p.status = 'active' AND p.deadline IS NOT NULL
+    AND p.deadline > ? AND p.deadline <= datetime('now', '+30 minutes')
+  `).all(now);
+
+  polls.forEach(poll => {
+    const reminderExists = db.prepare(`
+      SELECT 1 FROM poll_reminders WHERE poll_id = ? AND reminder_type = 'before_end_30'
+    `).get(poll.id);
+    if (reminderExists) return;
+
+    db.prepare(`
+      INSERT INTO poll_reminders (poll_id, reminder_time, reminder_type, is_sent)
+      VALUES (?, datetime('now'), 'before_end_30', 0)
+    `).run(poll.id);
+  });
+}
+
+setInterval(checkReminders, 60 * 1000);
 
 app.use(express.static(path.join(__dirname, 'public')));
 
